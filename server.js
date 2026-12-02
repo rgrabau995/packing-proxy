@@ -18,9 +18,11 @@ const APP_VERSION = process.env.RAILWAY_DEPLOYMENT_ID || process.env.RAILWAY_GIT
 app.use((req, res, next) => { res.setHeader('X-App-Version', APP_VERSION); next(); });
 
 // ── Accesso ─────────────────────────────────────────────────
-// UFFICIO_CODE (o il vecchio ACCESS_CODE) = logistica, MAGAZZINO_CODE = magazzino. Si impostano su Railway.
-const ROLE_LABEL = { ufficio: 'Logistica', magazzino: 'Magazzino' };
-const CODES = { ufficio: process.env.UFFICIO_CODE || process.env.ACCESS_CODE || '', magazzino: process.env.MAGAZZINO_CODE || '' };
+// UFFICIO_CODE (o il vecchio ACCESS_CODE) = logistica, MAGAZZINO_CODE = magazzino, FORMATO_CODE = formato. Si impostano su Railway.
+// Magazzino e Formato vedono solo gli ordini che la logistica ha caricato per loro (orders.dest).
+const ROLE_LABEL = { ufficio: 'Logistica', magazzino: 'Magazzino', formato: 'Formato' };
+const DESTS = ['magazzino', 'formato'];
+const CODES = { ufficio: process.env.UFFICIO_CODE || process.env.ACCESS_CODE || '', magazzino: process.env.MAGAZZINO_CODE || '', formato: process.env.FORMATO_CODE || '' };
 const SECRET = process.env.SESSION_SECRET || crypto.createHash('sha256').update('pk|' + CODES.ufficio + '|' + CODES.magazzino + '|' + (process.env.ANTHROPIC_API_KEY || '')).digest('hex');
 const DEV_OPEN = !CODES.ufficio && !CODES.magazzino && !process.env.RAILWAY_ENVIRONMENT; // solo in locale senza codici
 const sameCode = (a, b) => crypto.timingSafeEqual(crypto.createHash('sha256').update(String(a)).digest(), crypto.createHash('sha256').update(String(b)).digest());
@@ -50,9 +52,10 @@ const fail = (status, msg) => Object.assign(new Error(msg), { status });
 app.post('/api/login', (req, res) => {
   const { codice } = req.body || {};
   let role = null;
-  if (DEV_OPEN) role = String(codice).trim().toLowerCase() === 'magazzino' ? 'magazzino' : 'ufficio';
+  if (DEV_OPEN) { const c = String(codice).trim().toLowerCase(); role = DESTS.includes(c) ? c : 'ufficio'; }
   else if (CODES.ufficio && codice && sameCode(codice, CODES.ufficio)) role = 'ufficio';
   else if (CODES.magazzino && codice && sameCode(codice, CODES.magazzino)) role = 'magazzino';
+  else if (CODES.formato && codice && sameCode(codice, CODES.formato)) role = 'formato';
   if (!role) return res.status(401).json({ error: 'Codice di accesso errato.' });
   const days = 30;
   const p = { n: ROLE_LABEL[role], r: role, exp: Date.now() + days * 86400000 };
@@ -76,15 +79,16 @@ function saveFile(f, prefix) {
 }
 app.get('/api/files/:name', auth(), (req, res) => {
   const name = path.basename(req.params.name);
+  if (req.user.r !== 'ufficio' && !db.prepare('SELECT 1 FROM orders WHERE (file = ? OR scan_file = ?) AND dest = ?').get(name, name, req.user.r)) return res.status(404).end();
   const p = path.join(FILES, name);
   if (!fs.existsSync(p)) return res.status(404).end();
   res.sendFile(p);
 });
 
 // ── Ordini ──────────────────────────────────────────────────
-const getOrder = id => {
+const getOrder = (id, user) => {
   const o = db.prepare('SELECT * FROM orders WHERE id = ?').get(Number(id));
-  if (!o) throw fail(404, 'Ordine non trovato.');
+  if (!o || (user && user.r !== 'ufficio' && o.dest !== user.r)) throw fail(404, 'Ordine non trovato.');
   return o;
 };
 const getLines = id => db.prepare('SELECT * FROM order_lines WHERE order_id = ? ORDER BY item, pos').all(Number(id));
@@ -102,40 +106,42 @@ function orderView(o, role = 'ufficio') {
 
 app.get('/api/orders', auth(), (req, res) => {
   const rows = db.prepare(`SELECT o.*, (SELECT COUNT(*) FROM order_lines l WHERE l.order_id = o.id AND TRIM(COALESCE(l.roll_input,'')) != '') AS rotoli
-    FROM orders o ORDER BY CASE o.status WHEN 'da_preparare' THEN 0 WHEN 'preparato' THEN 1 ELSE 2 END, o.id DESC LIMIT 300`).all();
+    FROM orders o WHERE ? IN ('ufficio', o.dest) ORDER BY CASE o.status WHEN 'da_preparare' THEN 0 WHEN 'preparato' THEN 1 ELSE 2 END, o.id DESC LIMIT 500`).all(req.user.r);
   res.json(rows.map(o => {
     const items = JSON.parse(o.items);
-    return { id: o.id, n_ordine: o.n_ordine, data_ordine: o.data_ordine, cliente: o.cliente, localita: o.localita, status: o.status,
+    return { id: o.id, dest: o.dest, n_ordine: o.n_ordine, data_ordine: o.data_ordine, cliente: o.cliente, localita: o.localita, status: o.status,
       magazzino: o.magazzino, rotoli: o.rotoli, colli: items.reduce((s, i) => s + (i.rimosso ? 0 : i.colli || 0), 0), articoli: items.filter(i => !i.rimosso).length,
       prepared_by: o.prepared_by, prepared_date: o.prepared_date, ddt: o.ddt, created_at: o.created_at };
   }));
 });
 
 app.post('/api/orders', auth('ufficio'), ah(async (req, res) => {
-  const { file, magazzino } = req.body || {};
+  const { file, magazzino, dest } = req.body || {};
+  if (!DESTS.includes(dest)) throw fail(400, 'Scegliere se l\'ordine è per il Magazzino o per il Formato.');
   checkFile(file, ['application/pdf']);
   const d = await ai.readOrder(file);
   const fname = saveFile(file, 'conferma');
   const items = (d.prodotti || []).map(p => ({ codice: p.codice, descrizione: p.descrizione, gr_mq: p.gr_mq, colli: p.colli, quantita_kg: p.quantita_kg }));
-  const r = db.prepare(`INSERT INTO orders (n_ordine, data_ordine, cliente, indirizzo, localita, telefono, email, cod_cliente, modalita_carico, note_carico, magazzino, items, file, created_by)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(d.n_ordine, d.data_ordine, d.destinatario_nome, d.destinatario_indirizzo, d.localita, d.telefono, d.email,
-    d.cod_cliente, d.modalita_carico, d.note_carico, (magazzino || '').trim() || d.magazzino_partenza || null, JSON.stringify(items), fname, req.user.n);
+  const r = db.prepare(`INSERT INTO orders (n_ordine, data_ordine, cliente, indirizzo, localita, telefono, email, cod_cliente, modalita_carico, note_carico, magazzino, items, file, created_by, dest)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(d.n_ordine, d.data_ordine, d.destinatario_nome, d.destinatario_indirizzo, d.localita, d.telefono, d.email,
+    d.cod_cliente, d.modalita_carico, d.note_carico, (magazzino || '').trim() || d.magazzino_partenza || null, JSON.stringify(items), fname, req.user.n, dest);
   res.json(orderView(getOrder(r.lastInsertRowid)));
 }));
 
 app.get('/api/orders/:id', auth(), ah((req, res) => {
-  res.json(orderView(getOrder(req.params.id), req.user.r));
+  res.json(orderView(getOrder(req.params.id, req.user), req.user.r));
 }));
 
 // Dati dell'ordine modificabili dalla logistica (magazzino di partenza, cliente, articoli...).
 app.patch('/api/orders/:id', auth(), ah((req, res) => {
-  const o = getOrder(req.params.id);
+  const o = getOrder(req.params.id, req.user);
   const isMag = req.user.r !== 'ufficio';
   if (isMag || !Array.isArray(req.body?.items)) editable(o);
   // Il magazzino può scegliere solo il magazzino di partenza; il resto è della logistica.
-  const fields = isMag ? ['magazzino'] : ['n_ordine', 'data_ordine', 'cliente', 'indirizzo', 'localita', 'telefono', 'email', 'cod_cliente', 'modalita_carico', 'note_carico', 'magazzino'];
+  const fields = isMag ? ['magazzino'] : ['n_ordine', 'data_ordine', 'cliente', 'indirizzo', 'localita', 'telefono', 'email', 'cod_cliente', 'modalita_carico', 'note_carico', 'magazzino', 'dest'];
   const b = req.body || {};
   if (isMag && Array.isArray(b.items)) throw fail(403, 'Operazione riservata alla logistica.');
+  if ('dest' in b && !DESTS.includes(b.dest)) throw fail(400, 'Destinazione non valida.');
   for (const f of fields) if (f in b) db.prepare(`UPDATE orders SET ${f} = ? WHERE id = ?`).run(b[f] === '' ? null : b[f], o.id);
   if (Array.isArray(b.items)) db.prepare('UPDATE orders SET items = ? WHERE id = ?').run(JSON.stringify(b.items.map(i => ({
     codice: i.codice || null, descrizione: i.descrizione || '', gr_mq: i.gr_mq ?? null, colli: i.colli ?? null, quantita_kg: i.quantita_kg ?? null,
@@ -144,7 +150,7 @@ app.patch('/api/orders/:id', auth(), ah((req, res) => {
 }));
 
 app.delete('/api/orders/:id', auth('ufficio'), ah((req, res) => {
-  const o = getOrder(req.params.id);
+  const o = getOrder(req.params.id, req.user);
   if (o.status === 'chiuso') throw fail(409, 'Ordine chiuso: prima riaprirlo.');
   db.prepare('DELETE FROM orders WHERE id = ?').run(o.id);
   res.json({ ok: true });
@@ -165,9 +171,9 @@ const saveLines = tx((orderId, lines) => {
   }
 });
 app.put('/api/orders/:id/lines', auth(), ah((req, res) => {
-  const o = getOrder(req.params.id);
+  const o = getOrder(req.params.id, req.user);
   editable(o);
-  if (req.body?.submit && req.user.r === 'ufficio') throw fail(403, 'La conferma "preparato" la dà il magazzino.');
+  if (req.body?.submit && req.user.r === 'ufficio') throw fail(403, 'La conferma "preparato" la dà chi prepara (magazzino o formato).');
   // Righe visibili per prodotto e prodotti eliminati dal magazzino o dalla logistica (× con conferma).
   const items = JSON.parse(o.items);
   if (Array.isArray(req.body?.layout)) {
@@ -195,14 +201,14 @@ app.put('/api/orders/:id/lines', auth(), ah((req, res) => {
 
 // Riconosce al volo un rotolo mentre lo si scrive.
 app.get('/api/orders/:id/resolve', auth('ufficio'), ah((req, res) => {
-  const o = getOrder(req.params.id);
+  const o = getOrder(req.params.id, req.user);
   const it = JSON.parse(o.items)[Number(req.query.item) || 0] || {};
   res.json(resolve(it.codice, req.query.q, o.id, req.query.kg ? Number(String(req.query.kg).replace(',', '.')) : null));
 }));
 
 // Legge la foto / scansione del foglio compilato a mano. Non salva: le righe tornano alla pagina da controllare.
 app.post('/api/orders/:id/scan', auth(), ah(async (req, res) => {
-  const o = getOrder(req.params.id);
+  const o = getOrder(req.params.id, req.user);
   editable(o);
   const { file } = req.body || {};
   checkFile(file);
@@ -244,7 +250,7 @@ const closeOrder = tx((o, label, ddt, user) => {
   return n;
 });
 app.post('/api/orders/:id/close', auth('ufficio'), ah((req, res) => {
-  const o = getOrder(req.params.id);
+  const o = getOrder(req.params.id, req.user);
   if (o.status === 'chiuso') throw fail(409, 'Ordine già chiuso.');
   const ddt = String(req.body?.ddt || '').trim();
   const label = String(req.body?.label || '').trim();
@@ -256,7 +262,7 @@ app.post('/api/orders/:id/close', auth('ufficio'), ah((req, res) => {
   res.json({ ...orderView(getOrder(o.id)), scaricati: n });
 }));
 app.post('/api/orders/:id/reopen', auth('ufficio'), ah((req, res) => {
-  const o = getOrder(req.params.id);
+  const o = getOrder(req.params.id, req.user);
   tx(() => {
     db.prepare(`UPDATE rolls SET status = 'stock', out_label = NULL, out_date = NULL, order_id = NULL, seq = NULL WHERE order_id = ?`).run(o.id);
     db.prepare('UPDATE order_lines SET roll_id = NULL WHERE order_id = ?').run(o.id);
@@ -266,21 +272,21 @@ app.post('/api/orders/:id/reopen', auth('ufficio'), ah((req, res) => {
 }));
 // "Modifica ordine": un ordine confermato torna "da preparare" (per logistica e magazzino).
 app.post('/api/orders/:id/edit', auth(), ah((req, res) => {
-  const o = getOrder(req.params.id);
+  const o = getOrder(req.params.id, req.user);
   if (o.status === 'chiuso') throw fail(409, 'Ordine chiuso con DDT: non si può più modificare.');
   db.prepare(`UPDATE orders SET status = 'da_preparare' WHERE id = ?`).run(o.id);
   res.json(orderView(getOrder(o.id), req.user.r));
 }));
 // La logistica rimanda l'ordine al magazzino (es. rotoli da correggere): torna "da preparare".
 app.post('/api/orders/:id/back', auth('ufficio'), ah((req, res) => {
-  const o = getOrder(req.params.id);
+  const o = getOrder(req.params.id, req.user);
   if (o.status === 'chiuso') throw fail(409, 'Ordine chiuso: prima riaprirlo.');
   db.prepare(`UPDATE orders SET status = 'da_preparare' WHERE id = ?`).run(o.id);
   res.json(orderView(getOrder(o.id)));
 }));
 // Suggerisce come si chiama il cliente nel registro (com'è stato scritto le volte precedenti).
 app.get('/api/orders/:id/label', auth('ufficio'), ah((req, res) => {
-  const o = getOrder(req.params.id);
+  const o = getOrder(req.params.id, req.user);
   const words = String(o.cliente || '').replace(/[^\p{L}\s]/gu, ' ').split(/\s+/).filter(w => w.length > 3).slice(0, 2);
   let prev = null;
   if (words.length) {

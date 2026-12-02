@@ -108,6 +108,8 @@ table.list tr.click:hover td{background:#faf8f4}
 .b-info{background:var(--info-bg);color:var(--info)}
 .b-chiuso{background:var(--ok-bg);color:var(--ok)}
 
+.list-h{margin:22px 0 8px}
+@media (max-width:600px){.list [data-edit]{display:flex;margin-top:5px}table.list th,table.list td{padding-left:6px;padding-right:6px}table.list{font-size:13.5px}}
 .art{border:1px solid var(--line);border-radius:13px;margin-bottom:14px;overflow:hidden}
 .art-h{background:#faf8f4;padding:12px 14px;border-bottom:1px solid var(--line);display:flex;gap:8px;align-items:flex-start}
 .art-h>div:first-child{flex:1;min-width:0}
@@ -232,6 +234,9 @@ const $app = document.getElementById('app');
 const h = v => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 const fmtKg = v => v == null || v === '' ? '' : Number(v).toLocaleString('it-IT', { maximumFractionDigits: 1 });
 const fmtDate = iso => { if (!iso) return ''; const m = String(iso).match(/^(\d{4})-(\d{2})-(\d{2})/); return m ? `${m[3]}/${m[2]}/${m[1]}` : iso; };
+// Reparti che preparano gli ordini: ognuno vede solo i propri.
+const DESTS = ['magazzino', 'formato'];
+const DEST_LABEL = { magazzino: 'Magazzino', formato: 'Formato' };
 const STATUS = { da_preparare: 'Da preparare', preparato: 'Confermato', chiuso: 'Chiuso' };
 const store = { get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : v; } catch (_) { return d; } }, set(k, v) { try { localStorage.setItem(k, v); } catch (_) {} } };
 let me = null;
@@ -311,7 +316,7 @@ function renderChrome() {
   const SHOW_GIACENZA = false;
   const links = me?.ruolo === 'ufficio' && SHOW_GIACENZA ? [['#/ordini', 'Ordini'], ['#/magazzino', 'Giacenza']] : [];
   document.getElementById('nav').innerHTML = me ? links.map(([href, t]) => `<a href="${href}" class="${route.startsWith(href) || (href === '#/ordini' && route.startsWith('#/ordine')) || (href === '#/magazzino' && route.startsWith('#/prodotto')) ? 'on' : ''}">${t}</a>`).join('') : '';
-  document.getElementById('who').innerHTML = me ? `<span><b>${me.ruolo === 'ufficio' ? 'Logistica' : 'Magazzino'}</b></span><button id="logout">Esci</button>` : '';
+  document.getElementById('who').innerHTML = me ? `<span><b>${h(me.nome || '')}</b></span><button id="logout">Esci</button>` : '';
   if (me) document.getElementById('logout').onclick = async () => { await api('/api/logout', { method: 'POST' }); me = null; renderLogin(); };
 }
 async function route() {
@@ -337,7 +342,7 @@ function renderLogin() {
   renderChrome();
   $app.innerHTML = `<div class="login card">
     <div class="eyebrow">Accesso</div><h1>Programma di Carico</h1>
-    <p class="subtitle">Entra con il codice della logistica o del magazzino.</p>
+    <p class="subtitle">Entra con il codice della logistica, del magazzino o del formato.</p>
     <form id="lf" class="row" style="flex-direction:column;align-items:stretch;gap:12px">
       <label class="f">Codice di accesso<input class="t" id="lc" type="password" autocomplete="current-password"></label>
       <button class="btn btn-primary" type="submit">Entra</button>
@@ -357,49 +362,49 @@ function renderLogin() {
 // ── Ordini ─────────────────────────────────────────────────
 async function renderOrders() {
   const uff = me.ruolo === 'ufficio';
-  $app.innerHTML = `<div class="eyebrow">Programma di carico</div><h1>Ordini</h1>
-    <p class="subtitle">Il magazzino scrive i rotoli caricati e preme "Confermo: preparato". Un ordine confermato si riapre con "Modifica" e si stampa con "Stampa ordine".</p>
-    ${uff ? `<div class="card">
-      <h2>Nuovo ordine</h2>
-      <div class="drop-zone" id="dz"><div class="label">Trascina qui la conferma d'ordine (PDF)</div><div class="sub">oppure clicca per selezionarla</div><input type="file"></div>
-      <div class="grid2" style="margin-top:12px">
-        <label class="f">Magazzino di partenza<input class="t" id="mag" value="${h(store.get('pk_magazzino', ''))}" placeholder="Es. TORELLO LANDI — Porcari (LU)"></label>
-      </div>
-      <div id="ns"></div>
-    </div>` : ''}
-    <div class="card" style="padding:8px 8px 4px"><div id="ol"><div class="empty">Caricamento…</div></div></div>`;
-  if (uff) {
-    const mag = document.getElementById('mag');
-    mag.onchange = () => store.set('pk_magazzino', mag.value);
-    dropZone(document.getElementById('dz'), 'application/pdf', async file => {
-      const ns = document.getElementById('ns');
+  // Logistica: una casella di caricamento e un elenco per il Magazzino e per il Formato.
+  // Magazzino e Formato vedono solo i propri ordini (li filtra il server).
+  const box = d => `<div class="card">
+      <h2>Nuovo ordine · ${DEST_LABEL[d]}</h2>
+      <div class="drop-zone" data-dz="${d}"><div class="label">Trascina qui la conferma d'ordine (PDF) per il ${DEST_LABEL[d]}</div><div class="sub">oppure clicca per selezionarla</div><input type="file"></div>
+      <div id="ns-${d}"></div>
+    </div>`;
+  $app.innerHTML = `<div class="eyebrow">Programma di carico</div><h1>Ordini${uff ? '' : ' · ' + h(me.nome)}</h1>
+    <p class="subtitle">${uff ? 'Carica la conferma nella casella di chi prepara: Magazzino o Formato vedono solo i propri ordini.' : 'Scrivi i rotoli caricati e premi "Confermo: preparato".'} Un ordine confermato si riapre con "Modifica" e si stampa con "Stampa ordine".</p>
+    ${uff ? `<div class="grid2" style="align-items:start">${DESTS.map(box).join('')}</div>` : ''}
+    ${(uff ? DESTS : [me.ruolo]).map(d => `${uff ? `<h2 class="list-h">Ordini ${DEST_LABEL[d]}</h2>` : ''}<div class="card" style="padding:8px 8px 4px"><div data-ol="${d}"><div class="empty">Caricamento…</div></div></div>`).join('')}`;
+  if (uff) document.querySelectorAll('[data-dz]').forEach(dz => {
+    const d = dz.dataset.dz;
+    dropZone(dz, 'application/pdf', async file => {
+      const ns = document.getElementById('ns-' + d);
       status(ns, 'loading', `Lettura di "${file.name}" in corso… (circa 20 secondi)`);
       try {
         const f = await readFile(file);
-        store.set('pk_magazzino', mag.value);
-        const o = await api('/api/orders', { body: { file: f, magazzino: mag.value } });
+        const o = await api('/api/orders', { body: { file: f, dest: d } });
         location.hash = '#/ordine/' + o.id;
       } catch (e) { status(ns, 'error', e.message); }
     });
-  }
-  const list = await api('/api/orders');
-  const ol = document.getElementById('ol');
-  if (!ol) return;
-  // L'elenco si aggiorna da solo: lo stato cambia appena il magazzino conferma.
+  });
+  const all = await api('/api/orders');
+  if (!document.querySelector('[data-ol]')) return;
+  // L'elenco si aggiorna da solo: lo stato cambia appena chi prepara conferma.
   clearTimeout(window._poll);
   window._poll = setTimeout(() => { if ((location.hash || '#/ordini') === '#/ordini' && !document.querySelector('.status.loading') && !reloadIfOutdated()) renderOrders(); }, 30000);
-  if (!list.length) { ol.innerHTML = `<div class="empty">Nessun ordine${uff ? ': carica la prima conferma qui sopra.' : '.'}</div>`; return; }
-  ol.innerHTML = `<table class="list"><thead><tr><th>Ordine</th><th>Cliente</th><th class="hide-m">Magazzino</th><th class="num">Rotoli</th><th>Stato</th></tr></thead><tbody>
+  document.querySelectorAll('[data-ol]').forEach(ol => {
+    const list = all.filter(o => (o.dest || 'magazzino') === ol.dataset.ol);
+    if (!list.length) { ol.innerHTML = `<div class="empty">Nessun ordine${uff ? ': carica la prima conferma qui sopra.' : '.'}</div>`; return; }
+    ol.innerHTML = `<table class="list"><thead><tr><th>Ordine</th><th>Cliente</th><th class="hide-m">Magazzino</th><th class="num">Rotoli</th><th>Stato</th></tr></thead><tbody>
     ${list.map(o => `<tr class="click" data-id="${o.id}"><td><b>${h(o.n_ordine || '—')}</b><div class="muted">${h(o.data_ordine || '')}</div></td>
       <td>${h(o.cliente || '')}<div class="muted">${h(o.localita || '')}</div></td>
       <td class="hide-m muted">${h(o.magazzino || '')}</td>
       <td class="num">${o.rotoli} / ${o.colli}</td>
       <td><span class="badge b-${o.status}">${STATUS[o.status]}</span>${o.status === 'preparato' ? ` <button class="btn btn-sm" data-edit="${o.id}" title="Riapre l'ordine per modificarlo">✏️ Modifica</button>` : ''}${o.ddt ? `<div class="muted">DDT ${h(o.ddt)}</div>` : o.prepared_by && o.status !== 'da_preparare' ? `<div class="muted">da ${h(o.prepared_by)}${o.prepared_date ? ' · ' + fmtDate(o.prepared_date) : ''}</div>` : ''}</td></tr>`).join('')}
     </tbody></table>`;
-  ol.querySelectorAll('tr.click').forEach(tr => tr.onclick = e => { if (!e.target.closest('[data-edit]')) location.hash = '#/ordine/' + tr.dataset.id; });
-  ol.querySelectorAll('[data-edit]').forEach(b => b.onclick = async () => {
-    try { await api(`/api/orders/${b.dataset.edit}/edit`, { method: 'POST' }); toast('Ordine riaperto: ora si può modificare'); location.hash = '#/ordine/' + b.dataset.edit; }
-    catch (e) { toast(e.message, 5000); }
+    ol.querySelectorAll('tr.click').forEach(tr => tr.onclick = e => { if (!e.target.closest('[data-edit]')) location.hash = '#/ordine/' + tr.dataset.id; });
+    ol.querySelectorAll('[data-edit]').forEach(b => b.onclick = async () => {
+      try { await api(`/api/orders/${b.dataset.edit}/edit`, { method: 'POST' }); toast('Ordine riaperto: ora si può modificare'); location.hash = '#/ordine/' + b.dataset.edit; }
+      catch (e) { toast(e.message, 5000); }
+    });
   });
 }
 
@@ -457,6 +462,7 @@ function drawOrder() {
         <dt>Modalità di carico</dt><dd>${h(o.modalita_carico || '—')}</dd>
         <dt>Note di carico</dt><dd>${h(o.note_carico || '—')}</dd>
         <dt>Magazzino di partenza</dt><dd>${!ro ? magSelect(o.magazzino) : h(o.magazzino || '—')}</dd>
+        ${uff ? `<dt>Preparato da reparto</dt><dd>${!ro ? `<select class="t" id="odest" style="max-width:260px">${DESTS.map(d => `<option value="${d}"${(o.dest || 'magazzino') === d ? ' selected' : ''}>${DEST_LABEL[d]}</option>`).join('')}</select>` : `<b>${DEST_LABEL[o.dest] || 'Magazzino'}</b>`}</dd>` : ''}
         ${o.ddt ? `<dt>DDT</dt><dd><b>${h(o.ddt)}</b> · chiuso da ${h(o.closed_by)} il ${fmtDate(o.closed_at)}</dd>` : ''}
       </dl>
       ${o.file || (uff && !closed) ? `<div class="row m-center dlrow" style="margin-top:14px;padding-top:14px;border-top:1px solid var(--line)">
@@ -579,6 +585,11 @@ function bindOrder() {
       n_ordine: o.n_ordine, data_ordine: o.data_ordine, modalita_carico: o.modalita_carico, note_carico: o.note_carico, magazzino_partenza: o.magazzino, prodotti: o.items,
       preparato_da: document.getElementById('pby')?.value || o.prepared_by || '', data_carico: fmtDate(document.getElementById('pdate')?.value || o.prepared_date || '') };
     download(buildXlsx(d, { magazzino: (document.getElementById('omag')?.value || o.magazzino || '').trim(), extraRows: extra }), `ProgrammaCarico_${(o.n_ordine || 'ordine').replace(/\W/g, '')}.xlsx`);
+  };
+  const odest = document.getElementById('odest');
+  if (odest) odest.onchange = async () => {
+    try { await api('/api/orders/' + o.id, { method: 'PATCH', body: { dest: odest.value } }); cur.dest = odest.value; toast(`Ordine spostato al ${DEST_LABEL[odest.value]}`); }
+    catch (e) { odest.value = cur.dest || 'magazzino'; toast(e.message, 5000); }
   };
   const omag = document.getElementById('omag');
   if (omag) omag.onchange = async () => {
