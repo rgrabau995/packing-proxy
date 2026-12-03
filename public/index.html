@@ -236,7 +236,8 @@ const fmtKg = v => v == null || v === '' ? '' : Number(v).toLocaleString('it-IT'
 const fmtDate = iso => { if (!iso) return ''; const m = String(iso).match(/^(\d{4})-(\d{2})-(\d{2})/); return m ? `${m[3]}/${m[2]}/${m[1]}` : iso; };
 // Reparti che preparano gli ordini: ognuno vede solo i propri.
 const DESTS = ['magazzino', 'formato'];
-const DEST_LABEL = { magazzino: 'Magazzino', formato: 'Formato' };
+const DEST_LABEL = { magazzino: 'Magazzino', formato: 'Incerpi' };  // 'formato' è il nome interno del reparto Incerpi
+const DEST_FOR = { magazzino: 'il Magazzino', formato: 'Incerpi' };
 const STATUS = { da_preparare: 'Da preparare', preparato: 'Confermato', chiuso: 'Chiuso' };
 const store = { get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : v; } catch (_) { return d; } }, set(k, v) { try { localStorage.setItem(k, v); } catch (_) {} } };
 let me = null;
@@ -342,7 +343,7 @@ function renderLogin() {
   renderChrome();
   $app.innerHTML = `<div class="login card">
     <div class="eyebrow">Accesso</div><h1>Programma di Carico</h1>
-    <p class="subtitle">Entra con il codice della logistica, del magazzino o del formato.</p>
+    <p class="subtitle">Entra con il codice della logistica, del magazzino o di Incerpi.</p>
     <form id="lf" class="row" style="flex-direction:column;align-items:stretch;gap:12px">
       <label class="f">Codice di accesso<input class="t" id="lc" type="password" autocomplete="current-password"></label>
       <button class="btn btn-primary" type="submit">Entra</button>
@@ -366,11 +367,11 @@ async function renderOrders() {
   // Magazzino e Formato vedono solo i propri ordini (li filtra il server).
   const box = d => `<div class="card">
       <h2>Nuovo ordine · ${DEST_LABEL[d]}</h2>
-      <div class="drop-zone" data-dz="${d}"><div class="label">Trascina qui la conferma d'ordine (PDF) per il ${DEST_LABEL[d]}</div><div class="sub">oppure clicca per selezionarla</div><input type="file"></div>
+      <div class="drop-zone" data-dz="${d}"><div class="label">Trascina qui la conferma d'ordine (PDF) per ${DEST_FOR[d]}</div><div class="sub">oppure clicca per selezionarla</div><input type="file"></div>
       <div id="ns-${d}"></div>
     </div>`;
   $app.innerHTML = `<div class="eyebrow">Programma di carico</div><h1>Ordini${uff ? '' : ' · ' + h(me.nome)}</h1>
-    <p class="subtitle">${uff ? 'Carica la conferma nella casella di chi prepara: Magazzino o Formato vedono solo i propri ordini.' : 'Scrivi i rotoli caricati e premi "Confermo: preparato".'} Un ordine confermato si riapre con "Modifica" e si stampa con "Stampa ordine".</p>
+    <p class="subtitle">${uff ? 'Carica la conferma nella casella di chi prepara: Magazzino e Incerpi vedono solo i propri ordini.' : 'Scrivi i rotoli caricati e premi "Confermo: preparato".'} Un ordine confermato si riapre con "Modifica" e si stampa con "Stampa ordine".</p>
     ${uff ? `<div class="grid2" style="align-items:start">${DESTS.map(box).join('')}</div>` : ''}
     ${(uff ? DESTS : [me.ruolo]).map(d => `${uff ? `<h2 class="list-h">Ordini ${DEST_LABEL[d]}</h2>` : ''}<div class="card" style="padding:8px 8px 4px"><div data-ol="${d}"><div class="empty">Caricamento…</div></div></div>`).join('')}`;
   if (uff) document.querySelectorAll('[data-dz]').forEach(dz => {
@@ -588,7 +589,7 @@ function bindOrder() {
   };
   const odest = document.getElementById('odest');
   if (odest) odest.onchange = async () => {
-    try { await api('/api/orders/' + o.id, { method: 'PATCH', body: { dest: odest.value } }); cur.dest = odest.value; toast(`Ordine spostato al ${DEST_LABEL[odest.value]}`); }
+    try { await api('/api/orders/' + o.id, { method: 'PATCH', body: { dest: odest.value } }); cur.dest = odest.value; toast(`Ordine spostato a ${DEST_FOR[odest.value]}`); }
     catch (e) { odest.value = cur.dest || 'magazzino'; toast(e.message, 5000); }
   };
   const omag = document.getElementById('omag');

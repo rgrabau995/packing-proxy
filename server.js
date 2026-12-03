@@ -20,7 +20,7 @@ app.use((req, res, next) => { res.setHeader('X-App-Version', APP_VERSION); next(
 // ── Accesso ─────────────────────────────────────────────────
 // UFFICIO_CODE (o il vecchio ACCESS_CODE) = logistica, MAGAZZINO_CODE = magazzino, FORMATO_CODE = formato. Si impostano su Railway.
 // Magazzino e Formato vedono solo gli ordini che la logistica ha caricato per loro (orders.dest).
-const ROLE_LABEL = { ufficio: 'Logistica', magazzino: 'Magazzino', formato: 'Formato' };
+const ROLE_LABEL = { ufficio: 'Logistica', magazzino: 'Magazzino', formato: 'Incerpi' };  // 'formato' = reparto Incerpi
 const DESTS = ['magazzino', 'formato'];
 const CODES = { ufficio: process.env.UFFICIO_CODE || process.env.ACCESS_CODE || '', magazzino: process.env.MAGAZZINO_CODE || '', formato: process.env.FORMATO_CODE || '' };
 const SECRET = process.env.SESSION_SECRET || crypto.createHash('sha256').update('pk|' + CODES.ufficio + '|' + CODES.magazzino + '|' + (process.env.ANTHROPIC_API_KEY || '')).digest('hex');
@@ -117,7 +117,7 @@ app.get('/api/orders', auth(), (req, res) => {
 
 app.post('/api/orders', auth('ufficio'), ah(async (req, res) => {
   const { file, magazzino, dest } = req.body || {};
-  if (!DESTS.includes(dest)) throw fail(400, 'Scegliere se l\'ordine è per il Magazzino o per il Formato.');
+  if (!DESTS.includes(dest)) throw fail(400, 'Scegliere se l\'ordine è per il Magazzino o per Incerpi.');
   checkFile(file, ['application/pdf']);
   const d = await ai.readOrder(file);
   const fname = saveFile(file, 'conferma');
@@ -173,7 +173,7 @@ const saveLines = tx((orderId, lines) => {
 app.put('/api/orders/:id/lines', auth(), ah((req, res) => {
   const o = getOrder(req.params.id, req.user);
   editable(o);
-  if (req.body?.submit && req.user.r === 'ufficio') throw fail(403, 'La conferma "preparato" la dà chi prepara (magazzino o formato).');
+  if (req.body?.submit && req.user.r === 'ufficio') throw fail(403, 'La conferma "preparato" la dà chi prepara (Magazzino o Incerpi).');
   // Righe visibili per prodotto e prodotti eliminati dal magazzino o dalla logistica (× con conferma).
   const items = JSON.parse(o.items);
   if (Array.isArray(req.body?.layout)) {
