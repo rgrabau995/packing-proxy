@@ -41,6 +41,19 @@ a{color:inherit}
 .who b{color:#f4efe7;font-weight:600}
 .who button{background:none;border:1px solid #3a352f;color:#cfc7bb;border-radius:8px;padding:5px 10px;font-size:12px;cursor:pointer}
 
+.bell{position:relative;background:none;border:1px solid #3a352f;color:#f4efe7;border-radius:8px;padding:4px 9px;font-size:15px;cursor:pointer;line-height:1.2}
+.bell .bdg{position:absolute;top:-7px;right:-8px;background:#d9412f;color:#fff;font-size:11px;font-weight:800;border-radius:999px;min-width:19px;height:19px;display:grid;place-items:center;padding:0 5px}
+.bell .bdg:empty{display:none}
+.npanel{position:fixed;top:66px;right:max(12px,calc(50% - 570px));width:min(400px,calc(100vw - 24px));max-height:min(70vh,560px);overflow:auto;background:#fff;color:var(--ink);border:1px solid var(--line);border-radius:14px;box-shadow:0 18px 50px rgba(0,0,0,.18);z-index:40}
+.npanel[hidden]{display:none}
+.npanel .nh{display:flex;align-items:center;gap:8px;padding:12px 14px;border-bottom:1px solid var(--line);position:sticky;top:0;background:#fff}
+.npanel .nh b{font-size:15px;flex:1}
+.npanel .ni{display:flex;gap:10px;padding:11px 14px;border-bottom:1px solid var(--line);cursor:pointer;font-size:13.5px;line-height:1.35}
+.npanel .ni:hover{background:#faf8f4}
+.npanel .ni .dot{width:9px;height:9px;border-radius:50%;background:#1f5fbf;flex:none;margin-top:5px}
+.npanel .ni.read{color:var(--ink-soft)}.npanel .ni.read .dot{background:transparent}
+.npanel .ni .tm{font-size:12px;color:var(--ink-faint);margin-top:2px}
+.npanel .nperm{padding:10px 14px;border-bottom:1px solid var(--line);font-size:13px;background:#f3f7fd}
 .container{width:100%;max-width:1060px;margin:28px auto 0;padding:0 20px;flex:1}
 body.mag .container{max-width:780px} /* il magazzino compila un modulo: pagina stretta, colonne proporzionate */
 .eyebrow{font-size:11.5px;font-weight:700;letter-spacing:.12em;text-transform:uppercase;color:var(--red)}
@@ -223,6 +236,7 @@ footer{max-width:1160px;width:100%;margin:0 auto;padding:16px 20px 26px;font-siz
   <div class="who" id="who"></div>
 </div></div>
 
+<div class="npanel" id="npanel" hidden></div>
 <main class="container" id="app"></main>
 <footer><span>JARVIS · Serchio Distribuzione S.r.l.</span></footer>
 <div id="printArea"></div>
@@ -317,9 +331,82 @@ function renderChrome() {
   const SHOW_GIACENZA = false;
   const links = me?.ruolo === 'ufficio' && SHOW_GIACENZA ? [['#/ordini', 'Ordini'], ['#/magazzino', 'Giacenza']] : [];
   document.getElementById('nav').innerHTML = me ? links.map(([href, t]) => `<a href="${href}" class="${route.startsWith(href) || (href === '#/ordini' && route.startsWith('#/ordine')) || (href === '#/magazzino' && route.startsWith('#/prodotto')) ? 'on' : ''}">${t}</a>`).join('') : '';
-  document.getElementById('who').innerHTML = me ? `<span><b>${h(me.nome || '')}</b></span><button id="logout">Esci</button>` : '';
-  if (me) document.getElementById('logout').onclick = async () => { await api('/api/logout', { method: 'POST' }); me = null; renderLogin(); };
+  const uff = me?.ruolo === 'ufficio';
+  document.getElementById('who').innerHTML = me ? `${uff ? `<button class="bell" id="bell" title="Notifiche" aria-label="Notifiche">🔔<span class="bdg">${notif.unread || ''}</span></button>` : ''}<span><b>${h(me.nome || '')}</b></span><button id="logout">Esci</button>` : '';
+  if (me) document.getElementById('logout').onclick = async () => { await api('/api/logout', { method: 'POST' }); me = null; stopNotif(); renderLogin(); };
+  if (uff) { document.getElementById('bell').onclick = e => { e.stopPropagation(); toggleNotif(); }; startNotif(); }
+  else document.getElementById('npanel').hidden = true;
 }
+
+// ── Notifiche per la logistica ─────────────────────────────
+// Ogni 20 secondi chiede al portale cosa hanno fatto Magazzino e Incerpi.
+// Le nuove compaiono nella campanella, nel titolo della scheda e, se permesso, come notifica del computer/telefono.
+const notif = { unread: 0, items: [], timer: null, lastId: Number(store.get('pk_notif_last', 0)) || 0 };
+const canNotify = () => 'Notification' in window;
+function relTime(iso) {
+  const d = new Date(String(iso).replace(' ', 'T') + 'Z'), s = (Date.now() - d) / 1000;
+  if (s < 60) return 'adesso';
+  if (s < 3600) return `${Math.floor(s / 60)} min fa`;
+  if (s < 86400 && d.toDateString() === new Date().toDateString()) return 'oggi alle ' + d.toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' });
+  return d.toLocaleDateString('it-IT', { day: '2-digit', month: '2-digit' }) + ' ' + d.toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' });
+}
+async function pollNotif() {
+  if (me?.ruolo !== 'ufficio') return;
+  let r; try { r = await api('/api/notifications'); } catch (_) { return; }
+  const fresh = r.items.filter(n => n.id > notif.lastId && !n.read_at).reverse();
+  const first = notif.timer === 'starting';
+  Object.assign(notif, { unread: r.unread, items: r.items });
+  if (r.items[0]) { notif.lastId = Math.max(notif.lastId, r.items[0].id); store.set('pk_notif_last', notif.lastId); }
+  const b = document.querySelector('#bell .bdg'); if (b) b.textContent = r.unread || '';
+  document.title = (r.unread ? `(${r.unread}) ` : '') + 'Programma di Carico';
+  if (!document.getElementById('npanel').hidden) drawNotif();
+  // Avvisi solo per le novità arrivate mentre il portale è aperto (non per quelle vecchie all'apertura).
+  if (first || !fresh.length) return;
+  fresh.slice(-3).forEach(n => {
+    toast('🔔 ' + n.text, 6000);
+    if (canNotify() && Notification.permission === 'granted') {
+      try { const x = new Notification('Programma di Carico', { body: n.text, icon: 'icon-180.png', tag: 'pk-' + n.id }); x.onclick = () => { window.focus(); openNotif(n); x.close(); }; } catch (_) {}
+    }
+  });
+  // Se qualcuno ha confermato, aggiorna anche l'elenco ordini aperto.
+  if ((location.hash || '#/ordini') === '#/ordini' && !document.querySelector('.status.loading')) renderOrders();
+}
+function startNotif() {
+  if (notif.timer) return;
+  notif.timer = 'starting';
+  pollNotif().finally(() => { notif.timer = setInterval(pollNotif, 20000); });
+}
+function stopNotif() { if (notif.timer && notif.timer !== 'starting') clearInterval(notif.timer); notif.timer = null; document.title = 'Programma di Carico'; }
+function toggleNotif() {
+  const p = document.getElementById('npanel');
+  p.hidden = !p.hidden;
+  p.style.top = Math.round(document.querySelector('.topbar').getBoundingClientRect().bottom + 6) + 'px';
+  if (!p.hidden) { drawNotif(); pollNotif(); }
+}
+function drawNotif() {
+  const p = document.getElementById('npanel');
+  const ask = canNotify() && Notification.permission === 'default';
+  p.innerHTML = `<div class="nh"><b>Notifiche</b>${notif.unread ? '<button class="btn btn-sm btn-link" id="nall">Segna tutte come lette</button>' : ''}<button class="x" id="nclose" aria-label="Chiudi">×</button></div>
+    ${ask ? '<div class="nperm">Vuoi gli avvisi anche fuori dal portale (in un\'altra scheda o con la finestra ridotta)? <button class="btn btn-sm" id="nperm">Attiva avvisi</button></div>' : ''}
+    ${canNotify() && Notification.permission === 'denied' ? '<div class="nperm">Gli avvisi del browser sono bloccati: si riattivano dalle impostazioni del sito (icona a sinistra dell\'indirizzo).</div>' : ''}
+    ${notif.items.length ? notif.items.map(n => `<div class="ni${n.read_at ? ' read' : ''}" data-n="${n.id}"><span class="dot"></span><div><div>${h(n.text)}</div><div class="tm">${relTime(n.created_at)}</div></div></div>`).join('')
+      : '<div class="empty" style="padding:22px">Ancora nessuna notifica. Qui compare quello che fanno Magazzino e Incerpi.</div>'}`;
+  document.getElementById('nclose').onclick = () => { p.hidden = true; };
+  const all = document.getElementById('nall');
+  if (all) all.onclick = async () => { await api('/api/notifications/read', { body: {} }); pollNotif(); };
+  const perm = document.getElementById('nperm');
+  if (perm) perm.onclick = async () => { await Notification.requestPermission(); drawNotif(); if (Notification.permission === 'granted') toast('Avvisi attivati ✓'); };
+  p.querySelectorAll('[data-n]').forEach(el => el.onclick = () => openNotif(notif.items.find(n => n.id === Number(el.dataset.n))));
+}
+async function openNotif(n) {
+  if (!n) return;
+  document.getElementById('npanel').hidden = true;
+  if (!n.read_at) { try { await api('/api/notifications/read', { body: { id: n.id } }); } catch (_) {} }
+  if (n.order_id) location.hash = '#/ordine/' + n.order_id;
+  pollNotif();
+}
+document.addEventListener('click', e => { const p = document.getElementById('npanel'); if (p && !p.hidden && !p.contains(e.target) && !e.target.closest('#bell')) p.hidden = true; });
+
 async function route() {
   if (reloadIfOutdated()) return;
   if (!me) return renderLogin();

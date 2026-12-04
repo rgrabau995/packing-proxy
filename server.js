@@ -97,6 +97,12 @@ const getLines = id => db.prepare('SELECT * FROM order_lines WHERE order_id = ? 
 const editable = o => {
   if (o.status !== 'da_preparare') throw fail(409, 'Ordine già confermato: premere "Modifica ordine" per cambiarlo.');
 };
+// Notifica per la logistica quando Magazzino o Incerpi fanno qualcosa su un ordine.
+function notify(o, user, kind, what) {
+  if (!user || user.r === 'ufficio') return;
+  const text = `${ROLE_LABEL[user.r]} ${what} · ordine ${o.n_ordine || o.id}${o.cliente ? ' · ' + o.cliente : ''}`;
+  db.prepare('INSERT INTO notifications (order_id, actor, kind, text) VALUES (?,?,?,?)').run(o.id, user.r, kind, text);
+}
 function orderView(o, role = 'ufficio') {
   const lines = getLines(o.id);
   if (role !== 'ufficio') return { ...o, items: JSON.parse(o.items), lines: lines.map(({ roll_id, ...l }) => l) };
@@ -143,6 +149,7 @@ app.patch('/api/orders/:id', auth(), ah((req, res) => {
   if (isMag && Array.isArray(b.items)) throw fail(403, 'Operazione riservata alla logistica.');
   if ('dest' in b && !DESTS.includes(b.dest)) throw fail(400, 'Destinazione non valida.');
   for (const f of fields) if (f in b) db.prepare(`UPDATE orders SET ${f} = ? WHERE id = ?`).run(b[f] === '' ? null : b[f], o.id);
+  if (isMag && 'magazzino' in b && (b.magazzino || null) !== (o.magazzino || null)) notify(o, req.user, 'magazzino', `ha scelto il magazzino di partenza "${b.magazzino || '—'}"`);
   if (Array.isArray(b.items)) db.prepare('UPDATE orders SET items = ? WHERE id = ?').run(JSON.stringify(b.items.map(i => ({
     codice: i.codice || null, descrizione: i.descrizione || '', gr_mq: i.gr_mq ?? null, colli: i.colli ?? null, quantita_kg: i.quantita_kg ?? null,
     ...(i.righe != null ? { righe: i.righe } : {}), ...(i.rimosso ? { rimosso: true } : {}) }))), o.id);
@@ -186,7 +193,9 @@ app.put('/api/orders/:id/lines', auth(), ah((req, res) => {
     db.prepare('UPDATE orders SET items = ? WHERE id = ?').run(JSON.stringify(items), o.id);
   }
   const lines = (Array.isArray(req.body?.lines) ? req.body.lines : []).filter(l => !items[Number(l.item) || 0]?.rimosso);
+  const before = getLines(o.id).length;
   saveLines(o.id, lines);
+  const after = getLines(o.id);
   // "Preparato da" e data: scritti liberamente da chi prepara (la data dal calendario).
   const b = req.body || {};
   if ('prepared_by' in b || 'prepared_date' in b) {
@@ -195,7 +204,10 @@ app.put('/api/orders/:id/lines', auth(), ah((req, res) => {
   }
   if (b.submit) {
     db.prepare(`UPDATE orders SET status = 'preparato', prepared_at = datetime('now') WHERE id = ?`).run(o.id);
-  }
+    const rolls = after.filter(l => l.roll_input).length, colli = items.reduce((t, i) => t + (i.rimosso ? 0 : i.colli || 0), 0);
+    const gone = items.filter(i => i.rimosso).map(i => i.codice || i.descrizione).filter(Boolean);
+    notify(o, req.user, 'confermato', `ha confermato preparato (${rolls} rotoli su ${colli}${gone.length ? '; prodotti eliminati: ' + gone.join(', ') : ''})`);
+  } else if (!before && after.length) notify(o, req.user, 'iniziato', 'ha iniziato a preparare');
   res.json(orderView(getOrder(o.id), req.user.r));
 }));
 
@@ -275,6 +287,7 @@ app.post('/api/orders/:id/edit', auth(), ah((req, res) => {
   const o = getOrder(req.params.id, req.user);
   if (o.status === 'chiuso') throw fail(409, 'Ordine chiuso con DDT: non si può più modificare.');
   db.prepare(`UPDATE orders SET status = 'da_preparare' WHERE id = ?`).run(o.id);
+  if (o.status === 'preparato') notify(o, req.user, 'riaperto', 'ha riaperto con "Modifica ordine"');
   res.json(orderView(getOrder(o.id), req.user.r));
 }));
 // La logistica rimanda l'ordine al magazzino (es. rotoli da correggere): torna "da preparare".
@@ -497,6 +510,19 @@ app.delete('/api/mappings/:code', auth('ufficio'), ah((req, res) => {
 }));
 
 // ── Pagine ──────────────────────────────────────────────────
+// ── Notifiche (solo logistica) ──────────────────────────────
+app.get('/api/notifications', auth('ufficio'), (req, res) => {
+  const items = db.prepare('SELECT id, order_id, actor, kind, text, read_at, created_at FROM notifications ORDER BY id DESC LIMIT 60').all();
+  const unread = db.prepare('SELECT COUNT(*) AS n FROM notifications WHERE read_at IS NULL').get().n;
+  res.json({ unread, items });
+});
+app.post('/api/notifications/read', auth('ufficio'), ah((req, res) => {
+  const id = Number(req.body?.id);
+  if (id) db.prepare(`UPDATE notifications SET read_at = datetime('now') WHERE id = ? AND read_at IS NULL`).run(id);
+  else db.prepare(`UPDATE notifications SET read_at = datetime('now') WHERE read_at IS NULL`).run();
+  res.json({ ok: true });
+}));
+
 app.get('/api/config', (_, res) => res.json({ codeRequired: !DEV_OPEN, ai: ai.aiReady() }));
 app.get('/health', (_, res) => res.json({ status: 'ok' }));
 // La pagina e gli script si ricaricano sempre: dopo un aggiornamento nessuno resta con la versione vecchia.
